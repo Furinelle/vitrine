@@ -1,11 +1,56 @@
 # Vitrine · Cloudflare 自托管图库
 
-配合 [hanabi](https://github.com/Furinelle/hanabi) 使用的二次元图库：
+部署在 Cloudflare Workers 上的二次元插画图库，配合 [hanabi](https://github.com/Furinelle/hanabi) 使用：hanabi 审批通过的作品连同原图、标签一起入库，公开页面按来源、标签、关键词浏览，管理后台负责编辑、下线和相似图审核。
 
-- **存储**：图片进 R2，元数据/标签进 D1  
-- **入库**：`POST /api/ingest/prepare` → 预签名直传 R2 → `POST /api/ingest/commit`（Bearer token + JSON 清单）；旧的 `POST /api/ingest` multipart 仍可用  
-- **浏览**：Workers 静态页，按 **来源** / **标签** / 关键词筛选  
-- **标签**：使用帖子自带 tags（Pixiv/X），不做 AI 打标  
+当前版本 **v0.2.0** · Rust（workers-rs，编译为 WASM）+ R2 + D1 · 跑在 Workers 免费版上。
+
+## 概览
+
+### 架构
+
+```mermaid
+flowchart LR
+    H[hanabi] -->|"1. prepare（Bearer）"| W
+    H -->|"2. 预签名 PUT 直传"| R2[("R2<br/>原图")]
+    H -->|"3. commit"| W
+    U[访客] -->|浏览 / 筛选| W["Worker<br/>Rust · workers-rs"]
+    A[管理员] -->|"Cloudflare Access + 登录"| W
+    W --- D1[("D1<br/>作品 · 标签 · 指纹")]
+    W --- R2
+    O["Oracle 服务器<br/>相似图计算 · 冷存储"] -->|指纹与分组结果| W
+    W -.->|R2 未命中时回源| O
+```
+
+- **Worker**（[`src/lib.rs`](src/lib.rs)）：公开 API、管理后台 API、入库接口和 `/media` 图片出口，静态页面在 `public/`。
+- **R2** 存原图，**D1** 存作品、图片、标签、指纹和审核记录，共 24 个迁移。
+- **Oracle 服务器**上跑两件 Worker 免费版做不了的事：每天计算相似图分组（原生 Rust 程序 + CLIP），以及 R2 超过 8 GB 时把最早的原图搬到本地盘做冷存储。
+
+### 技术栈
+
+| 方面 | 用到的 |
+|---|---|
+| Worker | Rust、workers-rs、wasm-bindgen |
+| 存储 | Cloudflare R2、D1（SQLite）、Cache API |
+| 安全 | Cloudflare Access、HMAC 签名 cookie、CSRF 同源校验、限速绑定、CSP / HSTS |
+| 前端 | 原生 HTML / CSS / JavaScript |
+| 离线计算 | Rust（`vitrine-similar`）、Python（CLIP、局部图匹配、冷存储） |
+| 测试 | cargo test、Node 前端测试、Python 集成测试（临时 D1 / R2） |
+
+### 设计要点
+
+- **图片不经过 Worker**：入库分三步，先 `prepare` 校验清单并返回预签名地址，客户端直传 R2，再 `commit`。单次请求 CPU 约 3–11 ms，避开免费版 10 ms 上限（超限会报 1102）。签名里带 SHA-256，`commit` 时再核对大小、哈希和文件头魔数。
+- **幂等入库**：`Idempotency-Key` 相同且内容相同的重试直接复用已提交的回执，内容不同返回 409；元数据、审计和回执在同一个 D1 batch 里提交。
+- **去重分两层**：入库时按指纹找严格相同的图，只保留画质最高的一份；相似图和局部截图由 Oracle 每天计算分组，在后台人工审核。指纹由 hanabi 和 Oracle 算好再上传，Worker 不解码图片。
+- **删除可恢复**：删图先把原图备份到 `review-trash/`，D1 只控制可见性；有频道映射时同步删除 Telegram 消息，删除失败不回滚图库。
+- **免费额度内运行**：缩略图用 Cache API 存在边缘；公开标签统计按目录版本缓存；R2 快满 10 GB 免费额度时自动冷存储到 Oracle，`/media` 在 R2 未命中时回源。
+
+### 测试
+
+91 个 Rust 单元测试，另有 Node 前端测试和 19 个 Python 测试脚本。`npm run check` 跑格式、clippy、单元测试、前端测试和 WASM 构建；`npm run test:integration` 在临时 D1 / R2 上跑完整 HTTP 回归，覆盖浏览、安全、后台、去重并发、撤销和 96 MiB 流式入库。
+
+## 文档目录
+
+[版本与部署状态](#版本与部署状态) · [部署](#部署) · [API](#api) · [与 hanabi 的行为](#与-hanabi-的行为) · [本地开发](#本地开发) · [公开访问版本](#公开访问版本)
 
 ## 版本与部署状态
 
